@@ -1683,7 +1683,8 @@ EN: ${enRaw}`);
 async function adminSetSales(adminId, args) {
   const value = args.toLowerCase();
   if (!['open','closed','close'].includes(value)) return bot.sendMessage(adminId, 'Usage: /sales open or /sales closed');
-  db.setSetting('sales_open', value === 'open' ? 'true' : 'false', adminId);
+  try { db.setSetting('sales_open', value === 'open' ? 'true' : 'false', adminId); }
+  catch (error) { return bot.sendMessage(adminId, `⚠️ ${error.message}`); }
   await bot.sendMessage(adminId, `Sales are now ${value === 'open' ? 'OPEN' : 'CLOSED'}.`);
 }
 
