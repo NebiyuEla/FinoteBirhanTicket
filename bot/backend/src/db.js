@@ -180,6 +180,20 @@ export class TicketDatabase {
         published_at TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS draw_number_attempts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        draw_id TEXT NOT NULL REFERENCES draw_runs(id),
+        pool INTEGER NOT NULL CHECK(pool IN (50,100,200)),
+        number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 200),
+        created_by INTEGER NOT NULL,
+        drawn_at TEXT NOT NULL,
+        superseded_at TEXT,
+        published_at TEXT,
+        UNIQUE(draw_id,pool,number)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS draw_active_number
+        ON draw_number_attempts(pool) WHERE superseded_at IS NULL;
+
       CREATE TABLE IF NOT EXISTS winners (
         pool INTEGER PRIMARY KEY,
         draw_id TEXT NOT NULL,
@@ -677,6 +691,10 @@ export class TicketDatabase {
   }
 
   setSetting(key, value, adminId) {
+    if (key === 'sales_open' && String(value) === 'true' &&
+        this.db.prepare('SELECT 1 FROM draw_runs LIMIT 1').get()) {
+      throw new Error('Sales cannot reopen after a draw has started.');
+    }
     this.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by) VALUES(?,?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by=excluded.updated_by`)
       .run(key, String(value), nowIso(), adminId ?? null);
@@ -1072,7 +1090,7 @@ export class TicketDatabase {
   }
 
   winnerForPurchase(purchaseId) {
-    return this.db.prepare(`SELECT * FROM winners WHERE purchase_id=? LIMIT 1`).get(purchaseId) ?? null;
+    return this.db.prepare(`SELECT * FROM winners WHERE purchase_id=? AND published_at IS NOT NULL LIMIT 1`).get(purchaseId) ?? null;
   }
 
   ticketsForPurchase(purchaseId) {
@@ -1204,13 +1222,14 @@ export class TicketDatabase {
       sellers: this.db.prepare(`SELECT COUNT(*) AS c FROM sellers`).get().c,
       purchases: this.db.prepare(`SELECT COUNT(*) AS c FROM purchases`).get().c,
       tickets: this.db.prepare(`SELECT COUNT(*) AS c FROM tickets`).get().c,
-      winners: this.db.prepare(`SELECT COUNT(*) AS c FROM winners`).get().c
+      winners: this.getWinners({ publishedOnly: false }).length
     };
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.exec(`
         DELETE FROM winners;
+        DELETE FROM draw_number_attempts;
         DELETE FROM draw_runs;
         DELETE FROM tickets;
         DELETE FROM purchase_numbers;
@@ -1424,52 +1443,107 @@ export class TicketDatabase {
     this.db.prepare('DELETE FROM user_state WHERE telegram_id=?').run(telegramId);
   }
 
+  drawOwner(pool, number) {
+    return this.db.prepare(`SELECT t.*,p.source,p.linked_telegram_id AS purchase_linked_telegram_id
+      FROM tickets t JOIN purchases p ON p.id=t.purchase_id
+      WHERE t.pool=? AND t.number=? AND p.status='paid'`).get(pool,number) ?? null;
+  }
+
   drawWinners(adminId) {
-    if (this.salesOpen()) throw new Error('Close sales before drawing winners.');
-    const existing = this.db.prepare('SELECT COUNT(*) AS c FROM winners').get().c;
-    if (existing > 0) throw new Error('Winners have already been drawn.');
-    const snapshot = {};
-    for (const pool of [200, 100, 50]) {
-      const candidates = this.db.prepare(`SELECT t.*,p.source,p.linked_telegram_id AS purchase_linked_telegram_id FROM tickets t JOIN purchases p ON p.id=t.purchase_id WHERE t.pool=? ORDER BY t.id`).all(pool);
-      if (!candidates.length) throw new Error(`No paid tickets exist in the ${pool} ETB draw.`);
-      snapshot[pool] = candidates.map((c) => ({ id: c.id, purchase_id: c.purchase_id, number: c.number, owner_telegram_id: c.owner_telegram_id, linked_telegram_id: c.linked_telegram_id ?? c.purchase_linked_telegram_id ?? null, seller_id: c.seller_id ?? null }));
-    }
-    const snapshotJson = JSON.stringify(snapshot);
-    const drawId = `DRAW-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${shortCode(5)}`;
-    const hash = sha256(snapshotJson);
-    const now = nowIso();
+    if (!this.isAdmin(adminId)) throw new Error('Admin access required.');
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare('INSERT INTO draw_runs(id,created_by,created_at,snapshot_hash,snapshot_json) VALUES(?,?,?,?,?)').run(drawId, adminId, now, hash, snapshotJson);
-      const insert = this.db.prepare(`INSERT INTO winners(pool,draw_id,ticket_id,purchase_id,winner_telegram_id,winner_name,winner_phone,ticket_number,candidate_count,drawn_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?)`);
-      const chosen = [];
-      for (const pool of [200, 100, 50]) {
-        const candidates = this.db.prepare(`SELECT t.*,p.source,p.linked_telegram_id AS purchase_linked_telegram_id FROM tickets t JOIN purchases p ON p.id=t.purchase_id WHERE t.pool=? ORDER BY t.id`).all(pool);
-        const winner = candidates[cryptoRandomIndex(candidates.length)];
-        insert.run(pool, drawId, winner.id, winner.purchase_id, winner.linked_telegram_id ?? winner.purchase_linked_telegram_id ?? winner.owner_telegram_id, winner.owner_name, winner.owner_phone, winner.number, candidates.length, now);
-        chosen.push({ pool, ...winner, candidate_count: candidates.length });
+      if (this.salesOpen()) throw new Error('Close sales before drawing numbers.');
+      if (this.db.prepare('SELECT 1 FROM draw_runs LIMIT 1').get()) throw new Error('Numbers have already been drawn.');
+      const snapshot = {};
+      for (const pool of [200,100,50]) {
+        snapshot[pool] = this.db.prepare(`SELECT n.number,t.id AS ticket_id
+          FROM ticket_numbers n LEFT JOIN tickets t ON t.pool=n.pool AND t.number=n.number
+          WHERE n.pool=? ORDER BY n.number`).all(pool);
+        if (snapshot[pool].length !== 200) throw new Error('Incomplete ticket-number inventory.');
       }
+      const snapshotJson = JSON.stringify(snapshot);
+      const drawId = `DRAW-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${shortCode(5)}`;
+      const hash = sha256(snapshotJson), now = nowIso();
+      this.db.prepare('INSERT INTO draw_runs(id,created_by,created_at,snapshot_hash,snapshot_json) VALUES(?,?,?,?,?)').run(drawId,adminId,now,hash,snapshotJson);
+      const insert = this.db.prepare('INSERT INTO draw_number_attempts(draw_id,pool,number,created_by,drawn_at) VALUES(?,?,?,?,?)');
+      for (const pool of [200,100,50]) {
+        const number = snapshot[pool][cryptoRandomIndex(snapshot[pool].length)].number;
+        insert.run(drawId,pool,number,adminId,now);
+        this.log(adminId,'draw.number_selected','draw',drawId,{pool,number,candidateCount:200});
+      }
+      this.log(adminId,'draw.completed','draw',drawId,{snapshotHash:hash});
       this.db.exec('COMMIT');
-      this.log(adminId, 'draw.completed', 'draw', drawId, { snapshotHash: hash });
-      return { drawId, snapshotHash: hash, winners: chosen };
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+      return {drawId,snapshotHash:hash,winners:this.getWinners({publishedOnly:false})};
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+
+  redrawNumber(adminId, pool, expectedNumber = null) {
+    if (!this.isAdmin(adminId)) throw new Error('Admin access required.');
+    if (![200,100,50].includes(pool)) throw new Error('Usage: /redraw 200, /redraw 100 or /redraw 50');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (this.salesOpen()) throw new Error('Close sales before drawing.');
+      const current = this.db.prepare('SELECT * FROM draw_number_attempts WHERE pool=? AND superseded_at IS NULL').get(pool);
+      if (!current) throw new Error('Draw the numbers first.');
+      if (current.published_at || this.getSetting('winners_published') === 'true') throw new Error('Published numbers cannot be redrawn.');
+      if (expectedNumber !== null && current.number !== expectedNumber) throw new Error('This button is outdated. Open Draw Control again.');
+      if (this.drawOwner(pool,current.number)) throw new Error('This number has a registered ticket holder and cannot be redrawn.');
+      const candidates = this.db.prepare(`SELECT number FROM ticket_numbers WHERE pool=? AND number NOT IN
+        (SELECT number FROM draw_number_attempts WHERE draw_id=? AND pool=?) ORDER BY number`).all(pool,current.draw_id,pool);
+      if (!candidates.length) throw new Error('All numbers in this category have already been drawn.');
+      const number = candidates[cryptoRandomIndex(candidates.length)].number, now = nowIso();
+      this.db.prepare('UPDATE draw_number_attempts SET superseded_at=? WHERE id=?').run(now,current.id);
+      this.db.prepare('INSERT INTO draw_number_attempts(draw_id,pool,number,created_by,drawn_at) VALUES(?,?,?,?,?)').run(current.draw_id,pool,number,adminId,now);
+      this.log(adminId,'draw.number_redrawn','draw',current.draw_id,{pool,previousNumber:current.number,number,candidateCount:candidates.length,reason:'no registered ticket holder'});
+      this.db.exec('COMMIT');
+      return this.getWinners({publishedOnly:false}).find(w=>w.pool===pool);
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   publishWinners(adminId) {
-    const now = nowIso();
-    this.db.prepare('UPDATE winners SET published_at=? WHERE published_at IS NULL').run(now);
-    this.db.prepare('UPDATE draw_runs SET published_at=? WHERE published_at IS NULL').run(now);
-    this.setSetting('winners_published', 'true', adminId);
-    this.log(adminId, 'draw.published', 'draw', 'current');
+    if (!this.isAdmin(adminId)) throw new Error('Admin access required.');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (this.getSetting('winners_published') === 'true') throw new Error('Results are already published.');
+      const results = this.getWinners({publishedOnly:false});
+      if (results.length !== 3) throw new Error('Draw all three categories first.');
+      const now = nowIso();
+      const insert = this.db.prepare(`INSERT INTO winners(pool,draw_id,ticket_id,purchase_id,winner_telegram_id,winner_name,winner_phone,ticket_number,candidate_count,drawn_at,published_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
+      for (const w of results) {
+        if (!w.is_number_attempt) continue;
+        const owner = this.drawOwner(w.pool,w.ticket_number);
+        if (owner) insert.run(w.pool,w.draw_id,owner.id,owner.purchase_id,owner.linked_telegram_id ?? owner.purchase_linked_telegram_id ?? owner.owner_telegram_id,owner.owner_name,owner.owner_phone,w.ticket_number,w.candidate_count,w.drawn_at,now);
+      }
+      this.db.prepare('UPDATE winners SET published_at=? WHERE published_at IS NULL').run(now);
+      this.db.prepare('UPDATE draw_number_attempts SET published_at=? WHERE superseded_at IS NULL AND published_at IS NULL').run(now);
+      this.db.prepare('UPDATE draw_runs SET published_at=? WHERE published_at IS NULL').run(now);
+      this.setSetting('winners_published','true',adminId);
+      this.log(adminId,'draw.published','draw','current');
+      this.db.exec('COMMIT');
+      return this.getWinners({publishedOnly:true});
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   getWinners({ publishedOnly = true } = {}) {
-    return this.db.prepare(`SELECT * FROM winners ${publishedOnly ? 'WHERE published_at IS NOT NULL' : ''} ORDER BY pool DESC`).all();
+    const legacy = this.db.prepare(`SELECT w.*,t.seller_id,t.owner_telegram_id,t.linked_telegram_id,p.linked_telegram_id AS purchase_linked_telegram_id
+      FROM winners w JOIN tickets t ON t.id=w.ticket_id JOIN purchases p ON p.id=w.purchase_id
+      ${publishedOnly ? 'WHERE w.published_at IS NOT NULL' : ''}`).all();
+    const attempts = this.db.prepare(`SELECT a.*,(200-(SELECT COUNT(*) FROM draw_number_attempts prev
+      WHERE prev.draw_id=a.draw_id AND prev.pool=a.pool AND prev.id<a.id)) AS candidate_count
+      FROM draw_number_attempts a WHERE a.superseded_at IS NULL
+      ${publishedOnly ? 'AND a.published_at IS NOT NULL' : ''}
+      AND NOT EXISTS(SELECT 1 FROM winners w WHERE w.pool=a.pool)`).all();
+    const numbered = attempts.map(a=>{
+      // Published number-only results remain number-only; do not silently assign later purchases.
+      const owner = a.published_at ? null : this.drawOwner(a.pool,a.number);
+      return {...a,ticket_number:a.number,is_number_attempt:true,ticket_id:owner?.id ?? null,purchase_id:owner?.purchase_id ?? null,
+        winner_name:owner?.owner_name ?? '',winner_phone:owner?.owner_phone ?? '',winner_telegram_id:owner?.linked_telegram_id ?? owner?.purchase_linked_telegram_id ?? owner?.owner_telegram_id ?? null};
+    });
+    return [...legacy,...numbered].sort((a,b)=>b.pool-a.pool);
   }
+
 }
 
 function cryptoRandomId() {
