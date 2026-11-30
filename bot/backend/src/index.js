@@ -359,7 +359,7 @@ async function handleCommand(message, text) {
 
   if (cmd === '/admin') { await showAdminDashboard(telegramId); return true; }
 
-  if (['/setpayment','/addpayment','/paymentaccounts','/setdraw','/setprize','/sales','/broadcast','/export','/draw','/publish','/addadmin','/addseller','/sellerlist','/suspendseller','/approveseller','/ticket','/customer','/audit','/forceclear'].includes(cmd)) {
+  if (['/setpayment','/addpayment','/paymentaccounts','/setdraw','/setprize','/sales','/broadcast','/export','/draw','/redraw','/publish','/addadmin','/addseller','/sellerlist','/suspendseller','/approveseller','/ticket','/customer','/audit','/forceclear'].includes(cmd)) {
     if (!db.isAdmin(telegramId)) {
       await bot.sendMessage(telegramId, 'Admin access required.');
       return true;
@@ -373,6 +373,7 @@ async function handleCommand(message, text) {
     if (cmd === '/broadcast') return adminBroadcast(telegramId, args).then(() => true);
     if (cmd === '/export') { await adminExport(telegramId); return true; }
     if (cmd === '/draw') { await adminDraw(telegramId); return true; }
+    if (cmd === '/redraw') { await adminRedraw(telegramId, Number(args)); return true; }
     if (cmd === '/publish') { await adminPublish(telegramId); return true; }
     if (cmd === '/addadmin') {
       const id = Number(args);
@@ -1073,9 +1074,9 @@ async function showResults(chatId) {
   }
   const lines = winners.map((w) => am
     ? `🏆 ${w.pool} ብር — ${prizeSetting(w.pool,'am')}
-#${formatNumber(w.ticket_number)} · ${firstName(w.winner_name)} · ${maskPhone(w.winner_phone)}`
+${publicDrawNumber(w)}`
     : `🏆 ${w.pool} ETB — ${prizeSetting(w.pool,'en')}
-#${formatNumber(w.ticket_number)} · ${firstName(w.winner_name)} · ${maskPhone(w.winner_phone)}`);
+${publicDrawNumber(w)}`);
   await bot.sendMessage(chatId, `${am ? '🏆 የፍኖተ ብርሃን አሸናፊዎች' : '🏆 FinoteBirhan Winners'}
 
 ${lines.join('\n\n')}`);
@@ -1387,9 +1388,13 @@ async function handleCallback(query) {
     if (data === 'admin_export') return adminExport(telegramId);
     if (data === 'admin_help') return showAdminHelp(telegramId);
     if (data === 'admin_forceclear') return beginForceClear(telegramId);
-    if (data === 'admin_sales_open') { db.setSetting('sales_open', 'true', telegramId); return showDrawControls(telegramId); }
+    if (data === 'admin_sales_open') { try { db.setSetting('sales_open', 'true', telegramId); } catch (error) { await bot.sendMessage(telegramId, error.message); } return showDrawControls(telegramId); }
     if (data === 'admin_sales_close') { db.setSetting('sales_open', 'false', telegramId); return showDrawControls(telegramId); }
     if (data === 'admin_draw_now') return adminDraw(telegramId);
+    if (data.startsWith('admin_redraw:')) {
+      const [, pool, number] = data.split(':');
+      return adminRedraw(telegramId, Number(pool), Number(number));
+    }
     if (data === 'admin_publish') return adminPublish(telegramId);
 
     if (data.startsWith('admin_seller_ok:') || data.startsWith('admin_seller_no:')) {
@@ -1545,18 +1550,37 @@ async function showPoolStatus(telegramId) {
   await bot.sendMessage(telegramId, lines);
 }
 
+function publicDrawNumber(w) {
+  const details = [w.winner_name ? firstName(w.winner_name) : '', w.winner_phone ? maskPhone(w.winner_phone) : ''].filter(Boolean);
+  return ['#' + formatNumber(w.ticket_number), ...details].join(' · ');
+}
+
+function adminDrawNumber(w) {
+  return [`${w.pool} ETB · #${formatNumber(w.ticket_number)}`,w.winner_name,w.winner_phone,w.ticket_id].filter(Boolean).join(' · ');
+}
+
+function redrawButtons(winners) {
+  return winners.filter(w=>w.is_number_attempt && !w.published_at && !w.ticket_id)
+    .map(w=>[{text:`🎲 Redraw ${w.pool} ETB (#${formatNumber(w.ticket_number)})`,callback_data:`admin_redraw:${w.pool}:${w.ticket_number}`}]);
+}
+
 async function showDrawControls(telegramId) {
   const salesOpen = db.salesOpen();
   const winners = db.getWinners({ publishedOnly: false });
   const drawAt = db.getSetting('draw_at');
+  const published = db.getSetting('winners_published') === 'true';
+  const rows = [];
+  if (!winners.length) {
+    rows.push([{text:salesOpen?'🔒 Close sales':'🔓 Open sales',callback_data:salesOpen?'admin_sales_close':'admin_sales_open'}]);
+    if (!salesOpen) rows.push([{text:'🎲 Draw numbers',callback_data:'admin_draw_now'}]);
+  } else if (!published) {
+    rows.push(...redrawButtons(winners));
+    rows.push([{text:'📣 Publish results',callback_data:'admin_publish'}]);
+  }
+  rows.push([{text:'⬅️ Dashboard',callback_data:'admin_dashboard'}]);
   await bot.sendMessage(telegramId,
-    `🏆 Draw Control\n\nSales: ${salesOpen ? 'OPEN' : 'CLOSED'}\nDraw date: ${drawAt ? formatDrawDate(drawAt) : 'Not set'}\nWinners drawn: ${winners.length ? 'YES' : 'NO'}\nPublished: ${db.getSetting('winners_published') === 'true' ? 'YES' : 'NO'}\n\nThe draw only uses paid tickets.`,
-    { reply_markup: inlineKeyboard([
-      [{ text: salesOpen ? '🔒 Close sales' : '🔓 Open sales', callback_data: salesOpen ? 'admin_sales_close' : 'admin_sales_open' }],
-      [{ text: '🎲 Draw winners', callback_data: 'admin_draw_now' }, { text: '📣 Publish', callback_data: 'admin_publish' }],
-      [{ text: '⬅️ Dashboard', callback_data: 'admin_dashboard' }]
-    ]) }
-  );
+    `🏆 Draw Control\n\nSales: ${salesOpen?'OPEN':'CLOSED'}\nDraw date: ${drawAt?formatDrawDate(drawAt):'Not set'}\nPublished: ${published?'YES':'NO'}\n\n${winners.length?winners.map(adminDrawNumber).join('\n'):'Each prize category draws from all numbers 001–200.'}\n\n${!published && winners.length?'Check physical ticket holders before redrawing an unregistered number or publishing.':''}`,
+    {reply_markup:inlineKeyboard(rows)});
 }
 
 async function showAdminHelp(telegramId) {
@@ -1570,7 +1594,7 @@ async function showAdminHelp(telegramId) {
     `Time is treated as Ethiopia time (+03:00).\n\n` +
     `/sales open or /sales closed\n` +
     `/broadcast message\n` +
-    `/export\n/draw\n/publish\n/addadmin TELEGRAM_ID\n` +
+    `/export\n/draw\n/redraw 200|100|50 — draw another number if the current number has no registered holder\n/publish\n/addadmin TELEGRAM_ID\n` +
     `/addseller TELEGRAM_ID  — activate Ticket Seller role\n/sellerlist\n/suspendseller SELLER_ID\n/approveseller SELLER_ID\n` +
     `/ticket POOL NUMBER\n/customer NAME_OR_PHONE\n/audit [COUNT]\n/forceclear  — destructive reset with confirmation code`
   );
@@ -1685,14 +1709,22 @@ async function adminExport(adminId) {
 async function adminDraw(adminId) {
   try {
     const result = db.drawWinners(adminId);
-    const lines = result.winners.map((w) => `🏆 ${w.pool} ETB · #${formatNumber(w.number)} · ${w.owner_name} · ${w.owner_phone} · ${w.id}`).join('\n');
-    const adminWinnerText = `✅ Winners drawn but NOT published.\n\n${lines}\n\nAudit hash:\n${result.snapshotHash}\n\nFull names and phone numbers are shown only to admins and the relevant Ticket Seller.\nUse /publish when ready.`;
-    await bot.sendMessage(adminId, adminWinnerText);
-    for (const otherAdminId of db.listAdmins()) {
-      if (Number(otherAdminId) !== Number(adminId)) await safeSend(otherAdminId, adminWinnerText);
-    }
+    const message = `🎲 Numbers drawn — NOT published.\n\n${result.winners.map(adminDrawNumber).join('\n')}\n\nAudit hash:\n${result.snapshotHash}\n\nCheck physical holders before redrawing or publishing.`;
+    for (const id of db.listAdmins()) await safeSend(id,message);
+    await showDrawControls(adminId);
+  } catch(error) { await bot.sendMessage(adminId,`⚠️ ${error.message}`); }
+}
 
-    for (const winner of result.winners) {
+async function adminRedraw(adminId,pool,expectedNumber=null) {
+  try {
+    const result=db.redrawNumber(adminId,pool,expectedNumber);
+    for(const id of db.listAdmins()) await safeSend(id,`🎲 New number — NOT published.\n\n${adminDrawNumber(result)}`);
+    await showDrawControls(adminId);
+  } catch(error) { await bot.sendMessage(adminId,`⚠️ ${error.message}`); }
+}
+
+async function notifyPublishedTicketHolders(winners) {
+    for (const winner of winners) {
       const linkedBuyerId = winner.linked_telegram_id ?? winner.purchase_linked_telegram_id ?? null;
       if (winner.seller_id) {
         const seller = db.getSellerById(winner.seller_id);
@@ -1701,10 +1733,10 @@ async function adminDraw(adminId) {
             `🏆 ONE OF YOUR BUYERS WON!
 
 ` +
-            `Buyer: ${winner.owner_name}
-Phone: ${winner.owner_phone}
+            `Buyer: ${winner.winner_name}
+Phone: ${winner.winner_phone}
 ` +
-            `Winning ticket: #${formatNumber(winner.number)}
+            `Winning ticket: #${formatNumber(winner.ticket_number)}
 Draw: ${winner.pool} ETB
 
 ` +
@@ -1715,22 +1747,19 @@ Draw: ${winner.pool} ETB
       if (linkedBuyerId) {
         await sendPersonalWinnerMessage(linkedBuyerId, {
           pool: winner.pool,
-          ticket_number: winner.number,
-          winner_name: winner.owner_name,
-          winner_phone: winner.owner_phone
+          ticket_number: winner.ticket_number,
+          winner_name: winner.winner_name,
+          winner_phone: winner.winner_phone
         });
       } else if (!winner.seller_id && winner.owner_telegram_id) {
         await sendPersonalWinnerMessage(winner.owner_telegram_id, {
           pool: winner.pool,
-          ticket_number: winner.number,
-          winner_name: winner.owner_name,
-          winner_phone: winner.owner_phone
+          ticket_number: winner.ticket_number,
+          winner_name: winner.winner_name,
+          winner_phone: winner.winner_phone
         });
       }
     }
-  } catch (error) {
-    await bot.sendMessage(adminId, `⚠️ ${error.message}`);
-  }
 }
 
 async function sendPersonalWinnerMessage(chatId, winner) {
@@ -1761,22 +1790,22 @@ Keep your digital ticket. FinoteBirhan will contact you with prize collection de
 }
 
 async function adminPublish(adminId) {
-  const winners = db.getWinners({ publishedOnly: false });
-  if (!winners.length) return bot.sendMessage(adminId, 'Draw the winners first.');
-  db.publishWinners(adminId);
-  const publicWinners = db.getWinners({ publishedOnly: true });
+  let publicWinners;
+  try { publicWinners = db.publishWinners(adminId); }
+  catch (error) { return bot.sendMessage(adminId, `⚠️ ${error.message}`); }
+  await notifyPublishedTicketHolders(publicWinners);
   let sent = 0;
   for (const id of db.listUsersForBroadcast()) {
     const am = langOf(id) !== 'en';
     const text = am
       ? `🏆 የፍኖተ ብርሃን አሸናፊዎች
 
-${publicWinners.map((w) => `${w.pool} ብር — ${prizeSetting(w.pool,'am')} — #${formatNumber(w.ticket_number)} — ${firstName(w.winner_name)} — ${maskPhone(w.winner_phone)}`).join('\n')}
+${publicWinners.map((w) => `${w.pool} ብር — ${prizeSetting(w.pool,'am')} — ${publicDrawNumber(w)}`).join('\n')}
 
 እንኳን ደስ አላችሁ!`
       : `🏆 FinoteBirhan Winners
 
-${publicWinners.map((w) => `${w.pool} ETB — ${prizeSetting(w.pool,'en')} — #${formatNumber(w.ticket_number)} — ${firstName(w.winner_name)} — ${maskPhone(w.winner_phone)}`).join('\n')}
+${publicWinners.map((w) => `${w.pool} ETB — ${prizeSetting(w.pool,'en')} — ${publicDrawNumber(w)}`).join('\n')}
 
 Congratulations to the winners.`;
     try { await bot.sendMessage(id, text); sent += 1; } catch {}
