@@ -1,8 +1,0 @@
-.env
-.env.*
-!.env.example
-data/*.sqlite
-data/*.sqlite-*
-*.log
-.DS_Store
-node_modules/

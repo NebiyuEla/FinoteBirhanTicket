@@ -1,8 +1,0 @@
-.git/
-.github/
-tests/
-*.log
-data/*.sqlite
-data/*.sqlite-*
-.env.example
-README.md
